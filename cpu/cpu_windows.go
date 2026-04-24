@@ -25,6 +25,7 @@ var (
 	procGetLogicalProcessorInformationEx = common.Modkernel32.NewProc("GetLogicalProcessorInformationEx")
 	procGetSystemFirmwareTable           = common.Modkernel32.NewProc("GetSystemFirmwareTable")
 	procCallNtPowerInformation           = common.ModPowrProf.NewProc("CallNtPowerInformation")
+	procGetActiveProcessorGroupCount     = common.Modkernel32.NewProc("GetActiveProcessorGroupCount")
 )
 
 type win32_Processor struct { //nolint:revive //FIXME
@@ -261,41 +262,75 @@ func perCPUTimes() ([]TimesStat, error) {
 	return ret, nil
 }
 
-// makes call to Windows API function to retrieve performance information for each core
+// perfInfo returns performance info for all logical processors across all groups.
+// It tries NtQuerySystemInformationEx (Windows 7+) for group-aware results,
+// falling back to NtQuerySystemInformation on older systems or if the call fails.
 func perfInfo() ([]win32_SystemProcessorPerformanceInformation, error) {
-	// Make maxResults large for safety.
-	// We can't invoke the api call with a results array that's too small.
-	// If we have more than 2056 cores on a single host, then it's probably the future.
+	if err := common.ProcNtQuerySystemInformationEx.Find(); err == nil {
+		result, err := perfInfoEx()
+		if err == nil {
+			return result, nil
+		}
+	}
+	return perfInfoLegacy()
+}
+
+// perfInfoEx queries each processor group via NtQuerySystemInformationEx (Windows 7+)
+// and returns the combined per-logical-processor performance data for all groups.
+func perfInfoEx() ([]win32_SystemProcessorPerformanceInformation, error) {
+	groupCountRet, _, _ := procGetActiveProcessorGroupCount.Call()
+	groupCount := int(uint16(groupCountRet))
+	if groupCount <= 0 {
+		groupCount = 1
+	}
+
 	maxBuffer := 2056
-	// buffer for results from the windows proc
 	resultBuffer := make([]win32_SystemProcessorPerformanceInformation, maxBuffer)
-	// size of the buffer in memory
 	bufferSize := uintptr(win32_SystemProcessorPerformanceInfoSize) * uintptr(maxBuffer)
-	// size of the returned response
+
+	var all []win32_SystemProcessorPerformanceInformation
+	for g := 0; g < groupCount; g++ {
+		groupNum := uint16(g)
+		var retSize uint32
+		retCode, _, err := common.ProcNtQuerySystemInformationEx.Call(
+			win32_SystemProcessorPerformanceInformationClass,
+			uintptr(unsafe.Pointer(&groupNum)),
+			unsafe.Sizeof(groupNum),
+			uintptr(unsafe.Pointer(&resultBuffer[0])),
+			bufferSize,
+			uintptr(unsafe.Pointer(&retSize)),
+		)
+		if retCode != 0 {
+			return nil, fmt.Errorf("NtQuerySystemInformationEx group %d returned %d: %s", g, retCode, err.Error())
+		}
+		n := retSize / win32_SystemProcessorPerformanceInfoSize
+		all = append(all, resultBuffer[:n]...)
+	}
+	return all, nil
+}
+
+// perfInfoLegacy uses NtQuerySystemInformation (class 8) to retrieve per-CPU performance data.
+// This is not processor-group-aware and may only return data for one group on systems with >64 CPUs.
+func perfInfoLegacy() ([]win32_SystemProcessorPerformanceInformation, error) {
+	maxBuffer := 2056
+	resultBuffer := make([]win32_SystemProcessorPerformanceInformation, maxBuffer)
+	bufferSize := uintptr(win32_SystemProcessorPerformanceInfoSize) * uintptr(maxBuffer)
 	var retSize uint32
 
-	// Invoke windows api proc.
 	// The returned err from the windows dll proc will always be non-nil even when successful.
 	// See https://godoc.org/golang.org/x/sys/windows#LazyProc.Call for more information
 	retCode, _, err := common.ProcNtQuerySystemInformation.Call(
-		win32_SystemProcessorPerformanceInformationClass, // System Information Class -> SystemProcessorPerformanceInformation
-		uintptr(unsafe.Pointer(&resultBuffer[0])),        // pointer to first element in result buffer
-		bufferSize,                        // size of the buffer in memory
-		uintptr(unsafe.Pointer(&retSize)), // pointer to the size of the returned results the windows proc will set this
+		win32_SystemProcessorPerformanceInformationClass,
+		uintptr(unsafe.Pointer(&resultBuffer[0])),
+		bufferSize,
+		uintptr(unsafe.Pointer(&retSize)),
 	)
-
-	// check return code for errors
 	if retCode != 0 {
 		return nil, fmt.Errorf("call to NtQuerySystemInformation returned %d. err: %s", retCode, err.Error())
 	}
 
-	// calculate the number of returned elements based on the returned size
 	numReturnedElements := retSize / win32_SystemProcessorPerformanceInfoSize
-
-	// trim results to the number of returned elements
-	resultBuffer = resultBuffer[:numReturnedElements]
-
-	return resultBuffer, nil
+	return resultBuffer[:numReturnedElements], nil
 }
 
 // SystemInfo is an equivalent representation of SYSTEM_INFO in the Windows API.
